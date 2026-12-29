@@ -49,6 +49,9 @@ on:
       files:
         description: Optional Vitest file filters, space separated (empty runs the whole suite)
         default: ''
+      macos_runner:
+        description: macOS runner label (the project's CI uses macos-latest)
+        default: macos-latest
 
 permissions:
   contents: read
@@ -70,6 +73,7 @@ jobs:
           PLATFORMS: ${{ inputs.platforms }}
           SHARDS: ${{ inputs.ubuntu_shards }}
           REPEATS: ${{ inputs.repeats }}
+          MACOS_RUNNER: ${{ inputs.macos_runner }}
         run: |
           set -euo pipefail
           if [ "$EVENT" != "workflow_dispatch" ]; then
@@ -86,15 +90,15 @@ jobs:
           fi
           [ -n "$sha" ] || { echo "::error::$REF is not a branch, tag or full commit of $REPOSITORY"; exit 1; }
           matrix=$(node -e '
-            const [platforms, shards, repeats] = process.argv.slice(1);
+            const [platforms, shards, repeats, macosRunner] = process.argv.slice(1);
             const rows = [];
             for (let repeat = 1; repeat <= Number(repeats); repeat++) {
               if (platforms !== "macos") for (let shard = 1; shard <= Number(shards); shard++)
                 rows.push({ os: "ubuntu-latest", label: "ubuntu", shard, shards: Number(shards), repeat });
-              if (platforms !== "ubuntu") rows.push({ os: "macos-latest", label: "macos", shard: 1, shards: 1, repeat });
+              if (platforms !== "ubuntu") rows.push({ os: macosRunner, label: "macos", shard: 1, shards: 1, repeat });
             }
             process.stdout.write(JSON.stringify(rows));
-          ' "$PLATFORMS" "$SHARDS" "$REPEATS")
+          ' "$PLATFORMS" "$SHARDS" "$REPEATS" "${MACOS_RUNNER:-macos-latest}")
           { echo "run=true"; echo "sha=$sha"; echo "matrix=$matrix"; } >> "$GITHUB_OUTPUT"
           echo "Testing \`$REPOSITORY\` at \`$sha\` (\`$REF\`)." >> "$GITHUB_STEP_SUMMARY"
 
@@ -249,6 +253,15 @@ jobs:
           gh api "/repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT/jobs?per_page=100" > summary/jobs.json
           node .github/daemon-profile/summarize.mjs --results results --jobs summary/jobs.json --json summary/summary.json \
             | tee summary/summary.md >> "$GITHUB_STEP_SUMMARY"
+          # The same Markdown as notice annotations, which the check-runs API serves to readers without the artifact
+          # or log downloads that need a signed-in client. Annotations are cut at a few thousand characters, and a
+          # step keeps at most 10 notices.
+          node -e '
+            const text = require("node:fs").readFileSync("summary/summary.md", "utf8");
+            const enc = (s) => s.replace(/%/g, "%25").replace(/\r/g, "%0D").replace(/\n/g, "%0A");
+            for (let i = 0, part = 1; i < text.length && part <= 10; i += 3500, part++)
+              console.log(`::notice title=Profile summary part ${part}::${enc(text.slice(i, i + 3500))}`);
+          '
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: profile-summary
