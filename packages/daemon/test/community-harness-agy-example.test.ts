@@ -231,7 +231,7 @@ function start(openrig: { url: string }, opts: { args?: string[]; model?: string
     writeFileSync(config, opts.mcpRaw ?? JSON.stringify(opts.mcp?.(dir)));
     args.push("--mcp-config", config);
   }
-  const child: ChildProcess = spawn(process.execPath, [RUNNER, ...args], { cwd: dir, stdio: "pipe", env: {
+  const child: ChildProcess = spawn(process.execPath, [RUNNER, ...args], { cwd: dir, stdio: "pipe", detached: process.platform !== "win32", env: {
     [PATH_KEY]: process.env["PATH"]!, FAKE_LOG: logFile, OPENRIG_HOME: join(dir, "home"),
     OPENRIG_URL: openrig.url, OPENRIG_ACTIVITY_HOOK_TOKEN: "test-token",
     OPENRIG_SESSION_NAME: deriveCanonicalSessionName("dev", "agy", "test-rig"), OPENRIG_NODE_ID: "node-1", OPENRIG_OCCUPANT_GENERATION: "gen-1", OPENRIG_RUNTIME: "agy",
@@ -242,9 +242,10 @@ function start(openrig: { url: string }, opts: { args?: string[]; model?: string
   child.stderr!.on("data", (data: Buffer) => { out += data.toString(); });
   const exited = new Promise<number | null>((done) => child.on("exit", (code) => done(code)));
   cleanups.push(async () => {
-    child.kill("SIGKILL");
-    // The runner's own child (the fake harness) can still be writing in the folder: wait for the runner, then retry
-    // the removal, as macOS can report ENOTEMPTY while the last write lands.
+    // The runner's own child (the fake harness) can still be writing in the folder, so kill the runner's whole process
+    // group (it leads its own), wait for the runner, then retry the removal, as ENOTEMPTY follows a last write landing.
+    if (process.platform === "win32") child.kill("SIGKILL");
+    else try { process.kill(-child.pid!, "SIGKILL"); } catch { /* already gone */ }
     await Promise.race([exited, new Promise((done) => setTimeout(done, 2_000))]);
     rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 });
   });
@@ -269,6 +270,10 @@ async function waitFor<T>(probe: () => T | undefined | null | false, what: strin
     await new Promise((done) => setTimeout(done, 25));
   }
 }
+
+// The runner writes the launch record before its diagnostics reach the piped stdout, so a launch wait alone can read
+// the output too early; every output assertion after one waits for its text first.
+const waitForOut = (seat: { out: () => string }, text: string) => waitFor(() => seat.out().includes(text), `the runner's output ${JSON.stringify(text)}`);
 
 const events = (hooks: Hook[]) => hooks.filter((hook) => hook.body.hookEvent).map((hook) => `${String(hook.body.hookEvent)}/${String(hook.body.subtype)}`);
 const requests = (log: Array<Record<string, unknown>>, method: string) => log.filter((entry) => entry.method === method);
@@ -378,6 +383,7 @@ describe("the documented agy example runner", () => {
         mcpServers: [expect.objectContaining({ name: "local", command: process.execPath, args: ["--stdio"] })],
       });
       expect(seat.launch()).toMatchObject({ nativeRef: resumed ? "kept-conversation" : "sess-new-1" });
+      await waitForOut(seat, 'MCP sent: ["local"]');
       expect(seat.out()).toContain('MCP sent: ["local"]');
       expect(seat.out()).toContain("effective model unknown");
       expect(seat.out()).toContain("MCP session diagnostics withheld");
@@ -603,6 +609,7 @@ describe("the documented agy example runner", () => {
       { name: "events", type: "sse", url: "https://events.example/sse", headers: [] },
       { name: "local", command: process.execPath, args: ["--stdio", "fallback"], env: [{ name: "TEAM", value: "test" }] },
     ] });
+    await waitForOut(seat, 'MCP sent: ["docs","events","local"]');
     expect(seat.out()).toContain('MCP sent: ["docs","events","local"]');
     expect(seat.out()).not.toContain("connected");
     expect(requests(seat.log(), "session/load")).toHaveLength(0);
@@ -619,6 +626,7 @@ describe("the documented agy example runner", () => {
     const seat = start(await fakeOpenRig(), { mcpRaw });
     await waitFor(seat.launch, "the no-import session");
     expect(requests(seat.log(), "session/new")[0]?.params).toMatchObject({ mcpServers: [] });
+    await waitForOut(seat, "MCP no import applied");
     expect(seat.out()).toContain("MCP no import applied");
   });
 
@@ -639,8 +647,11 @@ describe("the documented agy example runner", () => {
     expect(requests(seat.log(), "session/new")[0]?.params).toMatchObject({ mcpServers: [
       { name: "before", command: process.execPath, args: [], env: [] }, { name: "after", command: process.execPath, args: [], env: [] },
     ] });
+    await waitForOut(seat, 'MCP left out "bad"');
     expect(seat.out()).toContain('MCP left out "bad"');
+    await waitForOut(seat, 'MCP selected: ["before","bad","after"]');
     expect(seat.out()).toContain('MCP selected: ["before","bad","after"]');
+    await waitForOut(seat, 'MCP sent: ["before","after"]');
     expect(seat.out()).toContain('MCP sent: ["before","after"]');
     expect(seat.out()).not.toContain("connected");
   });
@@ -658,6 +669,7 @@ describe("the documented agy example runner", () => {
     } });
     await waitFor(seat.launch, "the explicit executable selection");
     expect(requests(seat.log(), "session/new")[0]?.params).toMatchObject({ mcpServers: [{ name: "good", command: process.execPath }] });
+    await waitForOut(seat, 'MCP left out "workspace": stdio executable is unavailable');
     expect(seat.out()).toContain('MCP left out "workspace": stdio executable is unavailable');
   });
 
@@ -676,6 +688,7 @@ describe("the documented agy example runner", () => {
     } });
     await waitFor(seat.launch, "the regular executable selection");
     expect(requests(seat.log(), "session/new")[0]?.params).toMatchObject({ mcpServers: [{ name: "tool", command: executable }] });
+    await waitForOut(seat, 'MCP left out "directory": stdio executable is unavailable');
     expect(seat.out()).toContain('MCP left out "directory": stdio executable is unavailable');
   });
 
@@ -717,7 +730,9 @@ describe("the documented agy example runner", () => {
       ...["tool", "named"].map((name) => [name, join(first, "tool.cmd").toLowerCase()]),
       ["other", join(first, "other.exe").toLowerCase()], ["late", join(second, "late.exe").toLowerCase()],
       ["mixed", join(first, "tool.exe").toLowerCase()], ["listed", join(first, "server.mcp").toLowerCase()]]);
+    await waitForOut(seat, 'MCP sent: ["tool","named","other","late","mixed","listed"]');
     expect(seat.out()).toContain('MCP sent: ["tool","named","other","late","mixed","listed"]');
+    await waitForOut(seat, 'MCP left out "lone": stdio executable is unavailable');
     expect(seat.out()).toContain('MCP left out "lone": stdio executable is unavailable');
   });
 
@@ -754,6 +769,7 @@ describe("the documented agy example runner", () => {
     await waitFor(seat.launch, "the empty-PATHEXT selection");
     const sent = (requests(seat.log(), "session/new")[0]?.params as { mcpServers: Array<{ name: string; command: string }> }).mcpServers;
     expect(sent.map(({ name, command }) => [name, command.toLowerCase()])).toEqual([["named", join(bin, "tool.exe").toLowerCase()]]);
+    await waitForOut(seat, 'MCP left out "bare": stdio executable is unavailable');
     expect(seat.out()).toContain('MCP left out "bare": stdio executable is unavailable');
   });
 
@@ -763,6 +779,7 @@ describe("the documented agy example runner", () => {
     } }) });
     await waitFor(seat.launch, "the own environment lookup");
     expect(requests(seat.log(), "session/new")[0]?.params).toMatchObject({ mcpServers: [{ name: "good", command: process.execPath }] });
+    await waitForOut(seat, 'MCP left out "bad"');
     expect(seat.out()).toContain('MCP left out "bad"');
   });
 
@@ -798,6 +815,7 @@ describe("the documented agy example runner", () => {
     expect(opened[0]?.params).toMatchObject({ mcpServers: [
       { name: "fallback", command: process.execPath, args: ["public-fallback", "ordinary-value"] },
     ] });
+    for (const name of ["command", "argument", "environment", "url", "header"]) await waitForOut(seat, `MCP left out "${name}"`);
     for (const name of ["command", "argument", "environment", "url", "header"]) expect(seat.out()).toContain(`MCP left out "${name}"`);
     expect(seat.out()).not.toContain("test-token");
     expect(seat.launchText()).not.toContain("test-token");
@@ -816,6 +834,7 @@ describe("the documented agy example runner", () => {
     } });
     await waitFor(seat.launch, "the stdio-only session");
     expect(requests(seat.log(), "session/new")[0]?.params).toMatchObject({ mcpServers: [{ name: "local" }] });
+    for (const name of ["http", "sse", "restricted", "disabled"]) await waitForOut(seat, `MCP left out "${name}"`);
     for (const name of ["http", "sse", "restricted", "disabled"]) expect(seat.out()).toContain(`MCP left out "${name}"`);
     expect(seat.out()).not.toContain('MCP selected: ["disabled"');
     expect(existsSync(join(seat.dir, "helper-ran"))).toBe(false);
@@ -834,6 +853,7 @@ describe("the documented agy example runner", () => {
     await waitFor(seat.launch, "the planned session");
     expect(existsSync(join(seat.dir, "late-executable"))).toBe(true);
     expect(requests(seat.log(), "session/new")[0]?.params).toMatchObject({ mcpServers: [{ name: "first" }] });
+    await waitForOut(seat, 'MCP left out "later": stdio executable is unavailable');
     expect(seat.out()).toContain('MCP left out "later": stdio executable is unavailable');
   });
 
@@ -848,6 +868,7 @@ describe("the documented agy example runner", () => {
       return { mcpServers: { docs: { type: "http", url: "https://example.com", headersHelper: `${JSON.stringify(process.execPath)} ${JSON.stringify(helper)}` }, good: { command: process.execPath } } };
     } });
     await waitFor(seat.launch, "the surviving MCP server");
+    await waitForOut(seat, 'MCP left out "docs": headersHelper');
     expect(seat.out()).toContain('MCP left out "docs": headersHelper');
     expect(seat.out()).not.toContain(secret);
     expect(requests(seat.log(), "session/new")[0]?.params).toMatchObject({ mcpServers: [{ name: "good" }] });
@@ -876,6 +897,7 @@ describe("the documented agy example runner", () => {
     expect(requests(seat.log(), "session/new")[0]?.params).toMatchObject({ mcpServers: [
       { name: "first", headers: [{ name: "X-Server", value: "first" }] }, { name: "static" },
     ] });
+    for (const name of ["second", "third"]) await waitForOut(seat, `MCP left out "${name}": headersHelper preparation budget exhausted`);
     for (const name of ["second", "third"]) expect(seat.out()).toContain(`MCP left out "${name}": headersHelper preparation budget exhausted`);
   }, 30_000);
 
@@ -966,7 +988,9 @@ describe("the documented agy example runner", () => {
     const seat = start({ url: "http://127.0.0.1:1" }, { env: { FAKE_ECHO_MCP_FAIL: "1", FAKE_CAPS: JSON.stringify({ mcpCapabilities: { http: true } }) },
       mcp: () => ({ mcpServers: { docs: { type: "http", url: "https://example.com", headers: { Authorization: secret } } } }) });
     expect(await seat.exited).toBe(1);
+    await waitForOut(seat, "diagnostics withheld");
     expect(seat.out()).toContain("diagnostics withheld");
+    await waitForOut(seat, "rerun without --mcp-config to see agy's output");
     expect(seat.out()).toContain("rerun without --mcp-config to see agy's output");
     expect(seat.out()).not.toContain(secret);
     expect(seat.out()).not.toContain("version check:");

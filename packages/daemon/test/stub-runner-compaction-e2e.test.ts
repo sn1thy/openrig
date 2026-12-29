@@ -61,10 +61,16 @@ describe("buildStubTranscript (the stub authors its OWN session transcript)", ()
 describe("stub-runner compaction behavior (real-spawn wiring, R1)", () => {
   let child: ChildProcess | undefined;
   let dir: string | undefined;
-  afterEach(() => {
-    if (child && child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+  afterEach(async () => {
+    // The runner can still be writing into its folder until it has exited, which fails the removal with ENOTEMPTY:
+    // kill it, wait for its exit, then remove with retries for the last write landing.
+    if (child && child.exitCode === null && child.signalCode === null) {
+      const exited = new Promise((done) => child!.once("exit", done));
+      child.kill("SIGKILL");
+      await exited;
+    }
     child = undefined;
-    if (dir) rmSync(dir, { recursive: true, force: true });
+    if (dir) rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 });
     dir = undefined;
   });
 
