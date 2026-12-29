@@ -17,7 +17,6 @@ run-name: >-
 on:
   push:
     branches: ['inf/provide-hosted-daemon-profiling-workflow-on-fork-**']
-    paths: ['.github/workflows/daemon-profile.yml', '.github/daemon-profile/**']
   workflow_dispatch:
     inputs:
       repository:
