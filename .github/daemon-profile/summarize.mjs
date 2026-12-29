@@ -83,10 +83,12 @@ function diagnostics(rows) {
 function jobTimes(jobs) {
   const at = (value) => (value ? Date.parse(value) : NaN);
   return (jobs?.jobs ?? []).filter((job) => job.started_at && job.completed_at).map((job) => {
-    const runMs = at(job.completed_at) - at(job.started_at);
+    // A job no runner ever took still gets a started_at; all of its time was waiting, and none of it is billed.
+    const ran = Boolean(job.runner_name);
+    const runMs = ran ? at(job.completed_at) - at(job.started_at) : 0;
     return {
-      name: job.name, conclusion: job.conclusion, labels: job.labels,
-      queueMs: Math.max(0, at(job.started_at) - at(job.created_at)), runMs,
+      name: job.name, conclusion: ran ? job.conclusion : `${job.conclusion}, no runner`, labels: job.labels,
+      queueMs: Math.max(0, (ran ? at(job.started_at) : at(job.completed_at)) - at(job.created_at)), runMs,
       // GitHub bills each job in whole minutes, rounded up.
       billedMinutes: Math.ceil(runMs / 60000), createdAt: job.created_at, completedAt: job.completed_at,
     };
@@ -94,12 +96,19 @@ function jobTimes(jobs) {
 }
 
 const resultsDir = args.results;
-const suites = readdirSync(resultsDir, { withFileTypes: true }).filter((entry) => entry.isDirectory()).map((entry) => {
-  const dir = path.join(resultsDir, entry.name);
+// download-artifact puts each artifact in a folder of its own name, except when the pattern matches only one, which
+// it extracts straight into the results folder; every folder holding a meta.json is one suite job.
+const suiteDirs = (dir) => [
+  ...(existsSync(path.join(dir, "meta.json")) ? [dir] : []),
+  ...readdirSync(dir, { withFileTypes: true }).filter((entry) => entry.isDirectory())
+    .flatMap((entry) => suiteDirs(path.join(dir, entry.name))),
+];
+const suites = suiteDirs(resultsDir).map((dir) => {
   const timerRows = readdirSync(dir).filter((file) => /^setup-\d+\.jsonl$/.test(file))
     .flatMap((file) => readFileSync(path.join(dir, file), "utf8").split("\n").filter(Boolean).map((line) => JSON.parse(line)));
+  const meta = readJson(path.join(dir, "meta.json")) ?? {};
   return {
-    artifact: entry.name, meta: readJson(path.join(dir, "meta.json")) ?? {},
+    artifact: `suite-${meta.os}-s${meta.shard}-r${meta.repeat}`, meta,
     tests: testCounts(readJson(path.join(dir, "vitest.json"))),
     diagnostics: diagnostics(readJson(path.join(dir, "diagnostics.json")) ?? []),
     timer: timerRows.length ? setupTimer(timerRows) : undefined,
