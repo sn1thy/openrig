@@ -49,7 +49,7 @@ function setupTimer(rows) {
     totalMs: sum(rows.map((row) => row.totalMs)), spawnMs: sum(rows.map(spawnMs)),
     medianMs: quantile(rows.map((row) => row.totalMs), 0.5), p90Ms: quantile(rows.map((row) => row.totalMs), 0.9),
     firstInWorkerMedianMs: quantile(first.map((row) => row.totalMs), 0.5),
-    laterMedianMs: quantile(later.map((row) => row.totalMs), 0.5),
+    laterMedianMs: later.length ? quantile(later.map((row) => row.totalMs), 0.5) : undefined,
     commands,
   };
 }
@@ -132,7 +132,7 @@ lines.push("", "Setup share is Vitest's per-file setup time over the sum of setu
 for (const suite of suites.filter((s) => s.timer)) {
   const t = suite.timer;
   lines.push("", `### Setup span by operation: ${suite.artifact}`, "",
-    `${t.files} files in ${t.workers} workers. Span total ${sec(t.totalMs)}, median ${ms(t.medianMs)}, p90 ${ms(t.p90Ms)}; first file in a worker ${ms(t.firstInWorkerMedianMs)} median, later files ${ms(t.laterMedianMs)}. Child processes ${sec(t.spawnMs)} (${pct(t.spawnMs, t.totalMs)}); the rest is imports, file writes and environment work.`,
+    `${t.files} files in ${t.workers} workers. Span total ${sec(t.totalMs)}, median ${ms(t.medianMs)}, p90 ${ms(t.p90Ms)}; first file in a worker ${ms(t.firstInWorkerMedianMs)} median; later files ${t.laterMedianMs === undefined ? "none ran" : `${ms(t.laterMedianMs)} median`}. Child processes ${sec(t.spawnMs)} (${pct(t.spawnMs, t.totalMs)}); the rest is imports, file writes and environment work.`,
     "", "| Command | Calls | Files | Total | Mean per file |", "|---|---|---|---|---|");
   for (const [command, entry] of Object.entries(t.commands).sort((a, b) => b[1].ms - a[1].ms)) {
     lines.push(`| \`${command}\` | ${entry.count} | ${entry.files} | ${sec(entry.ms)} | ${ms(entry.ms / t.files)} |`);
